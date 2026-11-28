@@ -1,7 +1,8 @@
 
-"""Sincronizador entre la PC local y el servidor de la Estación Agrícola IoT.
+"""Sincronizador Nivel 2 <-> Nivel 3, con diagnóstico automático.
 
-Envía mediciones y promedios, consulta comandos remotos y verifica su aplicación.
+Envía a la nube lotes de mediciones individuales cada 10 minutos.
+No calcula promedios ni modifica el firmware del Arduino o ESP8266.
 """
 
 import ipaddress
@@ -12,29 +13,37 @@ import time
 import tomllib
 import uuid
 from datetime import datetime, timezone
-from getpass import getpass
 from pathlib import Path
 from threading import Event
 from urllib.parse import urlsplit
 
 import paho.mqtt.client as mqtt
 import requests
-# Archivos y frecuencias del sincronizador
+
+
+# ============================================================
+# 1. ARCHIVOS Y FRECUENCIAS
+# ============================================================
 
 BASE = Path(__file__).resolve().parent
 
 DB = BASE / "agro_local.db"
 CONFIG = BASE / "config_sincronizador.json"
-CONFIG_LOCAL = BASE / "config_local.json"
 ESTADO = BASE / "estado_sincronizacion.json"
 
 # Frecuencias en segundos.
-# Estos tiempos regulan el sincronizador, no el muestreo del Arduino.
-CADA_LECTURAS = 3
-CADA_RESUMEN = 20
+# El envío se revisa periódicamente, pero solo ocurre al cerrar
+# una ventana completa de 10 minutos. No cambia el muestreo local.
+DURACION_VENTANA = 600
+CADA_REVISION_LOTES = 5
+MAX_LECTURAS_LOTE = 1000
 CADA_COMANDOS = 3
 CADA_DIAGNOSTICO = 30
-# Configuración y credenciales
+
+
+# ============================================================
+# 2. CARGAR CONFIGURACIÓN
+# ============================================================
 
 if not DB.exists():
     raise SystemExit(
@@ -91,21 +100,16 @@ if SECRETS.exists():
     except (OSError, ValueError) as exc:
         print("[AVISO][CONFIG] Error leyendo secrets.toml:", exc)
 
-config_local = {}
-if CONFIG_LOCAL.exists():
-    config_local = json.loads(CONFIG_LOCAL.read_text(encoding="utf-8"))
-
 clave_mqtt = (
     cfg.get("mqtt_password")
-    or config_local.get("mqtt_password")
     or clave_secrets
     or os.environ.get("MQTT_PASSWORD")
 )
 
 if not clave_mqtt:
-    clave_mqtt = getpass("Contraseña MQTT: ")
-if not clave_mqtt:
-    raise SystemExit("[ERROR][MQTT] No se ingresó la contraseña del broker.")
+    raise SystemExit(
+        "[ERROR][MQTT] Falta mqtt_password."
+    )
 
 MQTT_HOST = cfg.get("mqtt_host", "127.0.0.1")
 MQTT_USER = cfg.get("mqtt_usuario", "agro")
@@ -117,7 +121,11 @@ sesion = requests.Session()
 sesion.headers.update({
     "Authorization": "Bearer " + TOKEN
 })
-# Comunicación con el servidor
+
+
+# ============================================================
+# 3. COMUNICACIÓN CON SERVIDOR
+# ============================================================
 
 def api(metodo, ruta, **kwargs):
     """Realiza solicitudes HTTP al Nivel 3."""
@@ -137,7 +145,11 @@ def api(metodo, ruta, **kwargs):
         )
 
     return respuesta.json()
-# Estado de la sincronización
+
+
+# ============================================================
+# 4. ESTADO DE SINCRONIZACIÓN
+# ============================================================
 
 def guardar_estado(estado):
     """Guarda el último registro enviado correctamente."""
@@ -156,15 +168,24 @@ def leer_estado():
     """Recupera el punto donde quedó la sincronización."""
 
     if ESTADO.exists():
-        return json.loads(
+        estado = json.loads(
             ESTADO.read_text(encoding="utf-8")
         )
+    else:
+        estado = {}
 
-    return {
-        "ultimo_id_subido": 0,
-        "ultima_ventana_epoch": 0
-    }
-# Consultas a la base local
+    estado.setdefault("ultimo_id_subido", 0)
+    estado.setdefault("ultima_ventana_epoch", 0)
+
+    estado["ultimo_id_subido"] = int(estado["ultimo_id_subido"])
+    estado["ultima_ventana_epoch"] = int(estado["ultima_ventana_epoch"])
+
+    return estado
+
+
+# ============================================================
+# 5. BASE DE DATOS LOCAL
+# ============================================================
 
 def query(sql, args=()):
     """Consulta SQLite sin alterar sus registros."""
@@ -189,141 +210,177 @@ def ultima_lectura_local():
     """)
 
     return filas[0] if filas else None
-# Envío de mediciones al servidor
 
-def subir_lecturas(estado):
-    """Envía únicamente las lecturas aún no sincronizadas."""
 
-    filas = query("""
-        SELECT
-            id,
-            fecha,
-            humedad_suelo,
-            luminosidad,
-            temperatura_suelo,
-            temperatura_aire,
-            humedad_aire,
-            intervalos
-        FROM mediciones
-        WHERE id > ?
-        ORDER BY id ASC
-        LIMIT 200
-    """, (estado["ultimo_id_subido"],))
+# ============================================================
+# 6. PREPARAR Y ENVIAR MEDICIONES INDIVIDUALES
+# ============================================================
 
-    # Si no existen nuevas mediciones, no se envía nada.
-    if not filas:
-        return
+def convertir_lectura(fila):
+    """Adapta una fila SQLite al formato que recibe la API."""
 
-    # La API usa nombres de campo propios; acá adaptamos los de SQLite local.
-    lecturas = []
-    for fila in filas:
-        try:
-            intervalos = json.loads(fila["intervalos"] or "[]")
-        except (TypeError, ValueError):
-            raise RuntimeError(f"Intervalos inválidos en la lectura {fila['id']}")
+    try:
+        intervalos = (
+            json.loads(fila["intervalos"])
+            if isinstance(fila["intervalos"], str)
+            else fila["intervalos"]
+        )
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"Intervalos inválidos en la medición local ID {fila['id']}."
+        ) from exc
 
-        lecturas.append({
-            "origen_id": int(fila["id"]),
-            "fecha_hora": fila["fecha"],
-            "humedad_suelo_adc": fila["humedad_suelo"],
-            "luminosidad_adc": fila["luminosidad"],
-            "temperatura_suelo_c": fila["temperatura_suelo"],
-            "temperatura_aire_c": fila["temperatura_aire"],
-            "humedad_aire_pct": fila["humedad_aire"],
-            "intervalos_s": intervalos,
-        })
-
-    respuesta = api(
-        "POST",
-        "/api/lecturas/lote",
-        json={"lecturas": lecturas}
-    )
-
-    # Solo avanzamos el cursor si el servidor respondió OK.
-    if respuesta.get("ok") is not True:
-        raise RuntimeError(
-            "El servidor no confirmó el lote de mediciones."
+    if not isinstance(intervalos, list) or len(intervalos) != 4:
+        raise ValueError(
+            f"La medición local ID {fila['id']} no tiene cuatro intervalos válidos."
         )
 
-    estado["ultimo_id_subido"] = lecturas[-1]["origen_id"]
+    return {
+        "origen_id": int(fila["id"]),
+        "fecha_hora": fila["fecha"],
+        "humedad_suelo_adc": fila["humedad_suelo"],
+        "luminosidad_adc": fila["luminosidad"],
+        "temperatura_suelo_c": fila["temperatura_suelo"],
+        "temperatura_aire_c": fila["temperatura_aire"],
+        "humedad_aire_pct": fila["humedad_aire"],
+        "intervalos_s": intervalos
+    }
 
+
+def inicializar_ventana(estado):
+    """Inicializa la primera ventana si todavía no existe un estado."""
+
+    if estado["ultima_ventana_epoch"] > 0:
+        return
+
+    filas = query("""
+        SELECT MIN(CAST(strftime('%s', fecha) AS INTEGER)) AS primera_epoch
+        FROM mediciones
+    """)
+
+    primera = filas[0]["primera_epoch"] if filas else None
+
+    if primera is None:
+        inicio = int(time.time()) // DURACION_VENTANA * DURACION_VENTANA
+    else:
+        inicio = int(primera) // DURACION_VENTANA * DURACION_VENTANA
+
+    estado["ultima_ventana_epoch"] = inicio
     guardar_estado(estado)
 
     print(
-        f"[NIVEL 3] {len(filas)} lecturas enviadas; "
-        f"último ID {estado['ultimo_id_subido']}"
+        "[ESTADO] Primera ventana de envío:",
+        datetime.fromtimestamp(inicio, timezone.utc).isoformat()
     )
-# Consolidación de ventanas de diez minutos
 
-def consolidar_y_subir(estado):
-    """Calcula promedios de ventanas completas de diez minutos."""
 
-    comienzo_actual = int(time.time()) // 600 * 600
+def enviar_lote_ventana(filas, estado):
+    """Envía las lecturas originales de una ventana, sin promediarlas."""
 
-    desde = estado["ultima_ventana_epoch"]
+    lecturas = [convertir_lectura(fila) for fila in filas]
 
-    filas = query("""
-        SELECT
-          (CAST(strftime('%s', fecha) AS INTEGER)/600)*600
-              AS inicio_epoch,
+    if not lecturas:
+        return 0
 
-          COUNT(*) AS cantidad_registros,
+    # La API admite hasta MAX_LECTURAS_LOTE por solicitud.
+    # Si una ventana supera ese límite, se divide en varios paquetes,
+    # manteniendo todas las mediciones individuales.
+    for posicion in range(0, len(lecturas), MAX_LECTURAS_LOTE):
+        paquete = lecturas[posicion:posicion + MAX_LECTURAS_LOTE]
 
-          AVG(humedad_suelo)
-              AS humedad_suelo_adc,
-
-          AVG(luminosidad)
-              AS luminosidad_adc,
-
-          AVG(temperatura_suelo)
-              AS temperatura_suelo_c,
-
-          AVG(temperatura_aire)
-              AS temperatura_aire_c,
-
-          AVG(humedad_aire)
-              AS humedad_aire_pct
-
-        FROM mediciones
-
-        WHERE CAST(strftime('%s', fecha) AS INTEGER) >= ?
-          AND CAST(strftime('%s', fecha) AS INTEGER) < ?
-
-        GROUP BY 1
-        ORDER BY 1
-    """, (desde, comienzo_actual))
-
-    for fila in filas:
-
-        inicio = fila.pop("inicio_epoch")
-
-        fila["inicio_utc"] = datetime.fromtimestamp(
-            inicio, timezone.utc
-        ).isoformat()
-
-        fila["fin_utc"] = datetime.fromtimestamp(
-            inicio + 600, timezone.utc
-        ).isoformat()
-
-        # Enviar el resumen al Nivel 3.
-        api("POST", "/api/resumenes", json=fila)
-
-        # Registrar solamente ventanas enviadas correctamente.
-        estado["ultima_ventana_epoch"] = inicio + 600
-
-        guardar_estado(estado)
-
-        print(
-            f"[NUBE] Resumen de {fila['inicio_utc']} "
-            f"enviado ({fila['cantidad_registros']} registros)"
+        respuesta = api(
+            "POST",
+            "/api/lecturas/lote",
+            json={"lecturas": paquete}
         )
 
-    if not filas and comienzo_actual > desde:
+        if respuesta.get("ok") is not True:
+            raise RuntimeError(
+                "El servidor no confirmó el lote de mediciones."
+            )
 
-        estado["ultima_ventana_epoch"] = comienzo_actual
+        procesadas = int(respuesta.get("procesadas", -1))
+        if procesadas != len(paquete):
+            raise RuntimeError(
+                f"La API confirmó {procesadas} lecturas, "
+                f"pero se enviaron {len(paquete)}."
+            )
 
+        estado["ultimo_id_subido"] = max(
+            estado["ultimo_id_subido"],
+            max(lectura["origen_id"] for lectura in paquete)
+        )
+
+    return len(lecturas)
+
+
+# ============================================================
+# 7. ENVÍO CADA 10 MINUTOS
+# ============================================================
+
+def consolidar_y_subir(estado):
+    """Agrupa las lecturas de cada ventana y las envía sin promediar."""
+
+    inicializar_ventana(estado)
+
+    # Solo se envían ventanas que ya terminaron.
+    ultima_ventana_cerrada = (
+        int(time.time()) // DURACION_VENTANA * DURACION_VENTANA
+    )
+
+    while (
+        estado["ultima_ventana_epoch"] + DURACION_VENTANA
+        <= ultima_ventana_cerrada
+    ):
+        inicio = estado["ultima_ventana_epoch"]
+        fin = inicio + DURACION_VENTANA
+
+        filas = query("""
+            SELECT
+                id,
+                fecha,
+                humedad_suelo,
+                luminosidad,
+                temperatura_suelo,
+                temperatura_aire,
+                humedad_aire,
+                intervalos
+            FROM mediciones
+            WHERE id > ?
+              AND CAST(strftime('%s', fecha) AS INTEGER) >= ?
+              AND CAST(strftime('%s', fecha) AS INTEGER) < ?
+            ORDER BY id ASC
+        """, (estado["ultimo_id_subido"], inicio, fin))
+
+        cantidad = enviar_lote_ventana(filas, estado)
+
+        # La ventana avanza únicamente después de confirmar todos sus lotes.
+        # Si falla una solicitud, se reintenta la ventana en el próximo ciclo.
+        estado["ultima_ventana_epoch"] = fin
         guardar_estado(estado)
-# Entrega de comandos y confirmaciones MQTT
+
+        inicio_texto = datetime.fromtimestamp(
+            inicio, timezone.utc
+        ).isoformat()
+        fin_texto = datetime.fromtimestamp(
+            fin, timezone.utc
+        ).isoformat()
+
+        if cantidad:
+            print(
+                f"[NIVEL 3] Ventana {inicio_texto} a {fin_texto}: "
+                f"{cantidad} mediciones individuales enviadas."
+            )
+        else:
+            print(
+                f"[NIVEL 3] Ventana {inicio_texto} a {fin_texto}: "
+                "sin mediciones para enviar."
+            )
+
+
+# ============================================================
+# 8. COMANDOS MQTT Y CONFIRMACIONES
+# ============================================================
 
 def enviar_mqtt(sensor, segundos):
     """Envía un intervalo y espera la confirmación MQTT."""
@@ -341,7 +398,6 @@ def enviar_mqtt(sensor, segundos):
 
     # Confirmación de conexión al broker.
     def conectado(cli, ud, flags, reason_code, properties):
-        """Se suscribe al tópico de confirmaciones cuando conecta MQTT."""
 
         if reason_code.is_failure:
 
@@ -368,7 +424,6 @@ def enviar_mqtt(sensor, segundos):
 
     # Confirmación de suscripción.
     def suscrito(cli, ud, mid, reason_codes, properties):
-        """Comprueba que el broker haya aceptado la suscripción."""
 
         if any(rc.is_failure for rc in reason_codes):
             fallos.append(
@@ -379,7 +434,6 @@ def enviar_mqtt(sensor, segundos):
 
     # Mensaje de confirmación del ESP8266.
     def mensaje(cli, ud, msg):
-        """Detecta el acuse que confirma el cambio aplicado por el Nano."""
 
         try:
             d = json.loads(
@@ -469,17 +523,24 @@ def enviar_mqtt(sensor, segundos):
             cliente.loop_stop()
         except Exception:
             pass
-# Consulta de comandos remotos
+
+
+# ============================================================
+# 9. CONSULTAR COMANDOS DEL SERVIDOR
+# ============================================================
 
 def procesar_comandos():
     """Busca comandos pendientes en el Nivel 3."""
 
-    respuesta = api(
+    pendientes = api(
         "GET",
         "/api/comandos/pendientes"
     )
 
-    comando = respuesta.get("comando") if isinstance(respuesta, dict) else None
+    # La API devuelve un objeto con la propiedad "comando".
+    # Si no hay comandos pendientes, esa propiedad viene como null.
+    comando = pendientes.get("comando") if isinstance(pendientes, dict) else None
+
     if not comando:
         return
 
@@ -509,7 +570,11 @@ def procesar_comandos():
     print(
         f"[NUBE] Resultado: {resultado} ({detalle})"
     )
-# Diagnóstico del broker MQTT
+
+
+# ============================================================
+# 10. DIAGNÓSTICO DE MOSQUITTO
+# ============================================================
 
 def comprobar_mqtt():
     """Comprueba si el broker acepta la conexión.
@@ -531,7 +596,6 @@ def comprobar_mqtt():
     )
 
     def al_conectar(cli, ud, flags, reason_code, properties):
-        """Guarda el resultado de la prueba de conexión al broker."""
 
         if not reason_code.is_failure:
             resultado[0] = "OK"
@@ -568,7 +632,11 @@ def comprobar_mqtt():
             cliente.loop_stop()
         except Exception:
             pass
-# Diagnóstico general del sistema
+
+
+# ============================================================
+# 11. DIAGNÓSTICO GENERAL DEL SISTEMA
+# ============================================================
 
 def diagnostico(estado):
     """Muestra el estado incluso cuando no hay datos nuevos."""
@@ -578,7 +646,11 @@ def diagnostico(estado):
     )
 
     print(f"\n[DIAG] Chequeo de las {hora}")
+
+    # --------------------------------------------------------
     # Comprobar SQLite
+    # --------------------------------------------------------
+
     try:
 
         ultima = ultima_lectura_local()
@@ -660,11 +732,15 @@ def diagnostico(estado):
             "[ERROR][SQLITE] No pude consultar SQLite:",
             exc
         )
+
+    # --------------------------------------------------------
     # Comprobar servidor HTTP
+    # --------------------------------------------------------
+
     try:
 
         respuesta = sesion.get(
-            URL + "/health",
+            URL + "/api/health",
             timeout=4
         )
 
@@ -687,7 +763,11 @@ def diagnostico(estado):
             "[ERROR][SERVIDOR] No responde:",
             exc
         )
+
+    # --------------------------------------------------------
     # Comprobar Mosquitto
+    # --------------------------------------------------------
+
     estado_mqtt = comprobar_mqtt()
 
     print(
@@ -702,7 +782,11 @@ def diagnostico(estado):
         )
 
     print("-" * 58)
-# Ejecución de tareas con reintentos
+
+
+# ============================================================
+# 12. EJECUTAR TAREAS CON MANEJO DE ERRORES
+# ============================================================
 
 def ejecutar(etiqueta, funcion, *args):
     """Evita que un fallo temporal cierre el sincronizador."""
@@ -730,10 +814,13 @@ def ejecutar(etiqueta, funcion, *args):
             f"[DIAG] Se reintentará {etiqueta} "
             f"en el próximo ciclo."
         )
-# Bucle principal
+
+
+# ============================================================
+# 13. PROGRAMA PRINCIPAL
+# ============================================================
 
 def main():
-    """Coordina el envío de datos, los resúmenes, los comandos y el diagnóstico periódico."""
 
     print(
         "Estación agrícola - "
@@ -748,6 +835,7 @@ def main():
     )
 
     print(
+        "Envío de mediciones individuales en lotes cada 10 minutos.\n"
         "Diagnóstico automático cada 30 segundos."
     )
 
@@ -757,9 +845,9 @@ def main():
     # Comprobar todo al iniciar.
     diagnostico(estado)
 
-    # Los tres procesos comienzan inmediatamente.
-    t_lectura = 0.0
-    t_resumen = 0.0
+    # El proceso revisa si se cerró una ventana de diez minutos.
+    # La revisión frecuente no provoca envíos antes de tiempo.
+    t_lotes = 0.0
     t_poll = 0.0
 
     # Próximo diagnóstico en 30 segundos.
@@ -769,24 +857,13 @@ def main():
 
         ahora = time.monotonic()
 
-        # Enviar mediciones pendientes.
-        if ahora - t_lectura >= CADA_LECTURAS:
+        # Enviar todas las lecturas individuales de la ventana cerrada.
+        if ahora - t_lotes >= CADA_REVISION_LOTES:
 
-            t_lectura = ahora
-
-            ejecutar(
-                "ENVIO LECTURAS",
-                subir_lecturas,
-                estado
-            )
-
-        # Enviar resumen de diez minutos.
-        if ahora - t_resumen >= CADA_RESUMEN:
-
-            t_resumen = ahora
+            t_lotes = ahora
 
             ejecutar(
-                "RESUMEN 10 MIN",
+                "LOTE 10 MIN",
                 consolidar_y_subir,
                 estado
             )
@@ -809,10 +886,13 @@ def main():
             diagnostico(estado)
 
         time.sleep(1)
-# Inicio del programa
+
+
+# ============================================================
+# 14. INICIO
+# ============================================================
 
 if __name__ == "__main__":
-    # Permite ejecutar el sincronizador directamente desde la terminal.
 
     try:
         main()

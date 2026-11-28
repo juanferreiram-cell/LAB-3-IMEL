@@ -212,7 +212,7 @@
         <div>
           <div class="eyebrow">Monitoreo y telecontrol · Nivel 3</div>
           <h2>Panel de instrumentación</h2>
-          <p>Visualización de mediciones, consulta histórica y configuración remota de sensores.</p>
+          <p>Visualización de mediciones individuales, consulta histórica y configuración remota de sensores.</p>
         </div>
         <div class="updated" id="lastUpdated">Esperando datos del servidor…</div>
       </section>
@@ -310,9 +310,17 @@
       </section>
 
       <section class="panel" style="margin-bottom:18px">
-        <h3>Históricos consolidados cada 10 minutos</h3>
-        <p class="sub">Promedios de las ventanas completas recibidas desde el sincronizador.</p>
-        <div class="table-wrap" id="summariesTable"><div class="empty">Cargando resúmenes…</div></div>
+        <h3>Mediciones enviadas en ventanas de 10 minutos</h3>
+        <p class="sub">Cada ventana conserva las lecturas individuales recibidas desde el Nivel 2. No se calculan promedios.</p>
+        <p class="note" id="batchStats">Cargando ventanas de mediciones…</p>
+        <div class="table-wrap" id="batchesTable"><div class="empty">Cargando mediciones…</div></div>
+        <div id="batchDetail" hidden style="margin-top:18px;padding-top:16px;border-top:1px solid var(--line)">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+            <h3 id="batchDetailTitle" style="margin:0">Detalle de mediciones</h3>
+            <button class="btn ghost" id="closeBatchDetail" type="button">Cerrar detalle</button>
+          </div>
+          <div class="table-wrap" id="batchDetailTable"></div>
+        </div>
       </section>
 
       <section class="panel">
@@ -336,18 +344,13 @@
     let timerCommands = null;
     let lastRows = [];
 
-    // Busca un elemento de la página por su identificador.
     const $ = (id) => document.getElementById(id);
-
-    // Escapa texto antes de insertarlo en el HTML de las tablas.
 
     function escapeHtml(value) {
       return String(value ?? '').replace(/[&<>"']/g, ch => ({
         '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
       }[ch]));
     }
-
-    // Envía una solicitud al backend y controla los errores de sesión.
 
     async function request(action, options = {}) {
       const response = await fetch(`${API}?action=${encodeURIComponent(action)}${options.query ? '&' + options.query : ''}`, {
@@ -370,14 +373,10 @@
       return data;
     }
 
-    // Convierte una fecha al formato que usan los campos date.
-
     function localDateString(date) {
       const d = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
       return d.toISOString().slice(0,10);
     }
-
-    // Carga por defecto los últimos siete días en el filtro histórico.
 
     function setDefaultDates() {
       const today = new Date();
@@ -387,15 +386,11 @@
       $('dateTo').value = localDateString(today);
     }
 
-    // Interpreta las fechas UTC que devuelve el servidor.
-
     function toDate(value) {
       if (!value) return null;
       const text = String(value).replace(' ', 'T');
       return new Date(text.endsWith('Z') ? text : text + 'Z');
     }
-
-    // Muestra una fecha en el formato local de Uruguay.
 
     function dateLabel(value) {
       const date = toDate(value);
@@ -404,22 +399,16 @@
         : String(value ?? '—');
     }
 
-    // Formatea valores numéricos respetando los decimales solicitados.
-
     function number(value, decimals = 1) {
       if (value === null || value === undefined || value === '') return '—';
       const n = Number(value);
       return Number.isFinite(n) ? n.toLocaleString('es-UY', {minimumFractionDigits:decimals, maximumFractionDigits:decimals}) : '—';
     }
 
-    // Convierte los intervalos guardados en JSON a una lista.
-
     function parseIntervals(value) {
       if (Array.isArray(value)) return value;
       try { return JSON.parse(value || '[]'); } catch (_) { return []; }
     }
-
-    // Actualiza las cinco mediciones y los intervalos actuales.
 
     function renderMetrics(row) {
       $('mSoil').innerHTML = `${number(row.humedad_suelo_adc,0)}<span class="unit">ADC</span>`;
@@ -436,8 +425,6 @@
       $('lastUpdated').textContent = `Última medición: ${dateLabel(row.fecha_hora)} · ID ${escapeHtml(row.origen_id)}`;
     }
 
-    // Convierte un color hexadecimal a RGBA para sombrear las bandas.
-
     function hexToRgba(hex, alpha = 0.14) {
       const clean = hex.replace('#','');
       const r = parseInt(clean.slice(0,2),16);
@@ -445,8 +432,6 @@
       const b = parseInt(clean.slice(4,6),16);
       return `rgba(${r},${g},${b},${alpha})`;
     }
-
-    // Dibuja una variable y su banda instrumental de referencia.
 
     function drawChart(id, rows, field, label, unit, color, tolerance, range, decimals = 1) {
       if (charts[id]) charts[id].destroy();
@@ -466,11 +451,44 @@
       const ctx = $(id).getContext('2d');
       charts[id] = new Chart(ctx, {
         type:'line',
-        data:{ labels, datasets:[
-          {label:'Límite inferior', data:lower, borderColor:'transparent', pointRadius:0, pointHitRadius:0, borderWidth:0, fill:false},
-          {label:'Límite superior', data:upper, borderColor:'transparent', pointRadius:0, pointHitRadius:0, borderWidth:0, fill:'-1', backgroundColor:hexToRgba(color,.14)},
-          {label, data:values, borderColor:color, backgroundColor:color, borderWidth:2, pointRadius:0, pointHoverRadius:4, tension:.24, spanGaps:false}
-        ]},
+        
+    data:{ labels, datasets:[
+        {
+          label:'Límite inferior',
+          data:lower,
+          borderColor:color,
+          borderDash:[6,4],
+          pointRadius:0,
+          pointHitRadius:0,
+          borderWidth:1.5,
+          fill:false,
+          tension:0
+        },
+        {
+          label:'Límite superior',
+          data:upper,
+          borderColor:color,
+          borderDash:[6,4],
+          pointRadius:0,
+          pointHitRadius:0,
+          borderWidth:1.5,
+          fill:'-1',
+          backgroundColor:hexToRgba(color,.22),
+          tension:0
+        },
+        {
+          label,
+          data:values,
+          borderColor:color,
+          backgroundColor:color,
+          borderWidth:2.5,
+          pointRadius:0,
+          pointHoverRadius:4,
+          tension:.24,
+          spanGaps:false
+        }
+    ]},
+
         options:{
           responsive:true, maintainAspectRatio:false, animation:false,
           interaction:{mode:'index',intersect:false},
@@ -486,8 +504,6 @@
       });
     }
 
-    // Actualiza todos los gráficos del panel.
-
     function renderCharts(rows) {
       if (!window.Chart) {
         $('serverLabel').textContent = 'No se pudo cargar Chart.js';
@@ -500,27 +516,85 @@
       drawChart('chartLight',rows,'luminosidad_adc','Señal LDR','ADC','#f4d06f',.5,[0,1023],0);
     }
 
-    // Construye la tabla con los promedios de diez minutos.
-
-    function renderSummaries(rows) {
-      if (!rows.length) {
-        $('summariesTable').innerHTML = '<div class="empty">Todavía no hay resúmenes para el período seleccionado. Se generan al cerrar cada ventana completa de 10 minutos.</div>';
-        return;
-      }
-      $('summariesTable').innerHTML = `<table><thead><tr>
-        <th>Inicio (UY)</th><th>Registros</th><th>Suelo ADC</th><th>Luz ADC</th><th>Temp. suelo</th><th>Temp. aire</th><th>HR aire</th>
-      </tr></thead><tbody>${rows.map(r => `<tr>
-        <td>${escapeHtml(dateLabel(r.inicio_utc))}</td>
-        <td>${escapeHtml(r.cantidad_registros)}</td>
-        <td>${number(r.humedad_suelo_adc,1)}</td>
-        <td>${number(r.luminosidad_adc,1)}</td>
-        <td>${number(r.temperatura_suelo_c,2)} °C</td>
-        <td>${number(r.temperatura_aire_c,2)} °C</td>
-        <td>${number(r.humedad_aire_pct,2)} %</td>
-      </tr>`).join('')}</tbody></table>`;
+    function epochLabel(epoch) {
+      const date = new Date(Number(epoch) * 1000);
+      if (Number.isNaN(date.getTime())) return '—';
+      return date.toLocaleString('es-UY', {
+        day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit'
+      });
     }
 
-    // Prepara la etiqueta visual correspondiente al estado de un comando.
+    function renderBatches(rows) {
+      const panel = $('batchDetail');
+
+      if (!rows.length) {
+        $('batchStats').textContent = 'No hay mediciones recibidas para el período seleccionado.';
+        $('batchesTable').innerHTML = '<div class="empty">Todavía no hay ventanas de mediciones para mostrar.</div>';
+        panel.hidden = true;
+        return;
+      }
+
+      const total = rows.reduce((sum, row) => sum + Number(row.cantidad_registros || 0), 0);
+      $('batchStats').textContent = `${rows.length} ventanas de 10 minutos · ${total.toLocaleString('es-UY')} mediciones individuales. Seleccioná una ventana para consultar todos sus datos.`;
+
+      $('batchesTable').innerHTML = `<table><thead><tr>
+        <th>Ventana (UY)</th><th>Primera lectura</th><th>Última lectura</th>
+        <th>Cantidad de datos</th><th>ID inicial</th><th>ID final</th><th>Detalle</th>
+      </tr></thead><tbody>${rows.map(row => {
+        const inicio = Number(row.inicio_epoch);
+        const fin = inicio + 600;
+        return `<tr>
+          <td>${escapeHtml(epochLabel(inicio))} – ${escapeHtml(epochLabel(fin))}</td>
+          <td>${escapeHtml(dateLabel(row.primera_lectura))}</td>
+          <td>${escapeHtml(dateLabel(row.ultima_lectura))}</td>
+          <td>${escapeHtml(row.cantidad_registros)}</td>
+          <td>${escapeHtml(row.primer_origen_id ?? '—')}</td>
+          <td>${escapeHtml(row.ultimo_origen_id ?? '—')}</td>
+          <td><button class="btn batch-view-btn" type="button" data-epoch="${inicio}">Ver datos</button></td>
+        </tr>`;
+      }).join('')}</tbody></table>`;
+
+      $('batchesTable').querySelectorAll('.batch-view-btn').forEach(button => {
+        button.addEventListener('click', () => openBatchDetail(Number(button.dataset.epoch)));
+      });
+    }
+
+    async function openBatchDetail(epoch) {
+      const panel = $('batchDetail');
+      panel.hidden = false;
+      $('batchDetailTitle').textContent = `Lecturas individuales: ${epochLabel(epoch)} – ${epochLabel(epoch + 600)}`;
+      $('batchDetailTable').innerHTML = '<div class="empty">Cargando lecturas…</div>';
+
+      try {
+        const query = new URLSearchParams({inicio_epoch:String(epoch)}).toString();
+        const result = await request('batch_measurements', {query});
+        const rows = result.datos || [];
+
+        if (!rows.length) {
+          $('batchDetailTable').innerHTML = '<div class="empty">No se encontraron lecturas en esta ventana.</div>';
+          return;
+        }
+
+        $('batchDetailTable').innerHTML = `<table><thead><tr>
+          <th>Fecha y hora</th><th>ID de origen</th><th>Humedad suelo (ADC)</th>
+          <th>Luz (ADC)</th><th>Temp. suelo</th><th>Temp. aire</th><th>HR aire</th><th>Intervalos (s)</th>
+        </tr></thead><tbody>${rows.map(row => {
+          const intervals = parseIntervals(row.intervalos_s);
+          return `<tr>
+            <td>${escapeHtml(dateLabel(row.fecha_hora))}</td>
+            <td>${escapeHtml(row.origen_id)}</td>
+            <td>${number(row.humedad_suelo_adc,0)}</td>
+            <td>${number(row.luminosidad_adc,0)}</td>
+            <td>${number(row.temperatura_suelo,2)} °C</td>
+            <td>${number(row.temperatura_aire,2)} °C</td>
+            <td>${number(row.humedad_aire,2)} %</td>
+            <td>${escapeHtml(intervals.length ? intervals.join(' / ') : '—')}</td>
+          </tr>`;
+        }).join('')}</tbody></table>`;
+      } catch (error) {
+        $('batchDetailTable').innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;
+      }
+    }
 
     function statusPill(state) {
       const labels = {
@@ -532,8 +606,6 @@
       const cls = ['pendiente','confirmado','sin_confirmacion','error'].includes(state) ? state : '';
       return `<span class="pill ${cls}">${escapeHtml(labels[state] || state || '—')}</span>`;
     }
-
-    // Muestra los comandos enviados y sus confirmaciones.
 
     function renderCommands(rows) {
       if (!rows.length) {
@@ -553,8 +625,6 @@
       </tr>`).join('')}</tbody></table>`;
     }
 
-    // Consulta las mediciones y los resúmenes del período elegido.
-
     async function loadMeasurements() {
       const desde = $('dateFrom').value;
       const hasta = $('dateTo').value;
@@ -573,18 +643,15 @@
         renderCharts(rows);
       }
 
-      const summary = await request('summaries', {query});
-      renderSummaries(summary.datos || []);
+      const batchQuery = new URLSearchParams({desde, hasta, limite:'5000'}).toString();
+      const batches = await request('batches', {query:batchQuery});
+      renderBatches(batches.datos || []);
     }
-
-    // Actualiza la lista de comandos remotos.
 
     async function loadCommands() {
       const result = await request('commands');
       renderCommands(result.datos || []);
     }
-
-    // Actualiza los datos y el estado de conexión del servidor.
 
     async function refreshAll() {
       try {
@@ -598,23 +665,17 @@
       }
     }
 
-    // Muestra un mensaje de resultado debajo del formulario.
-
     function showMessage(id, message, ok) {
       const node = $(id);
       node.textContent = message;
       node.className = `message ${ok ? 'ok' : 'err'}`;
     }
 
-    // Limpia el mensaje anterior del formulario.
-
     function hideMessage(id) {
       const node = $(id);
       node.textContent = '';
       node.className = 'message';
     }
-
-    // Vuelve a mostrar el formulario cuando no hay una sesión válida.
 
     function showLogin(message = '') {
       $('app').hidden = true;
@@ -624,8 +685,6 @@
       if (timerCommands) clearInterval(timerCommands);
       timerRefresh = timerCommands = null;
     }
-
-    // Abre el panel y activa las actualizaciones automáticas.
 
     async function showApp() {
       $('loginView').hidden = true;
@@ -659,6 +718,7 @@
 
     $('filterButton').addEventListener('click', () => refreshAll());
     $('refreshButton').addEventListener('click', () => refreshAll());
+    $('closeBatchDetail').addEventListener('click', () => { $('batchDetail').hidden = true; });
 
     $('commandForm').addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -686,8 +746,6 @@
         $('commandButton').textContent = 'Enviar configuración';
       }
     });
-
-    // Prepara las fechas y comprueba si ya existe una sesión.
 
     async function init() {
       setDefaultDates();
